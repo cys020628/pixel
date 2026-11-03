@@ -1,0 +1,6 @@
+{
+  "name": "pixel",
+  "description": "Animated pixel mission-control pane for Claude Code",
+  "owner": { "name": "cys020628" },
+  "plugins": [{ "name": "pixel", "source": "./", "description": "Animated pixel mission-control pane for Claude Code" }]
+}
