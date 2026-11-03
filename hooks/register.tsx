@@ -29,7 +29,7 @@ type FState = 'read' | 'editing' | 'edited' | 'error'
 type FileRec = { state: FState; touched: number; hits: number; add: number; del: number; flash: number }
 type Act = {
   id: string; tool: string; target: string; name: string; dir: string; file?: string
-  start: number; end?: number; ok?: boolean; agent?: string; add: number; del: number
+  start: number; end?: number; ok?: boolean; agent?: string; add: number; del: number; err?: string
 }
 type AgentRec = { id?: string; key: string; type: string; desc: string; last: number; born: number; done: boolean; tools: number }
 type Particle = { x: number; y: number; vx: number; vy: number; g: number; life: number; max: number; c: number }
@@ -40,6 +40,9 @@ const acts: Act[] = []
 const agents: AgentRec[] = []
 const parts: Particle[] = []
 const limits: { five?: Limit; week?: Limit } = {}
+const stats = { calls: 0, fail: 0 }
+let ctxPct: number | undefined // context window fill, as the status line has it
+let sessionStart = Date.now()
 let frame = 0
 let geom = { cols: 48, rows: 30 }
 let turnActive = false
@@ -97,17 +100,26 @@ const text = (b: Buf, x: number, y: number, s: string, fg: number) => {
     x++
   }
 }
+const TERM_DEFAULT = 0x01000000 // "the terminal's default color" in a Raster cell
 const encode = (b: Buf): string => {
   const words = new Uint32Array(b.w * b.h * 3)
   for (let i = 0; i < b.w * b.h; i++) {
-    let cp = 0x20, fg = TEXT, bg = BG
+    // a pixel of exactly BG means "nothing here": the terminal's own background shows
+    const t = b.top[i] === BG ? -1 : b.top[i]
+    const u = b.bot[i] === BG ? -1 : b.bot[i]
+    let cp = 0x20, fg = TEXT, bg = TERM_DEFAULT
     if (b.ch[i]) {
       cp = b.ch[i]; fg = b.fg[i]
-      if (b.top[i] >= 0) bg = b.top[i]
-    } else if (b.top[i] >= 0 || b.bot[i] >= 0) {
-      cp = 0x2580 // upper half block: fg = top pixel, bg = bottom pixel
-      fg = b.top[i] >= 0 ? b.top[i] : BG
-      bg = b.bot[i] >= 0 ? b.bot[i] : BG
+      if (t >= 0) bg = t
+    } else if (t >= 0 && u >= 0) {
+      cp = 0x2580; fg = t; bg = u // upper half block: fg = top pixel, bg = bottom pixel
+    } else if (t >= 0) {
+      cp = 0x2580; fg = t // top pixel only; the bottom half is the terminal's background
+    } else if (u >= 0) {
+      // bottom pixel only: a LOWER half block painted in fg, so the empty top half is
+      // the terminal's background -- never its default foreground (that was the gray
+      // bar sitting above every thin bar)
+      cp = 0x2584; fg = u
     }
     words[i * 3] = cp; words[i * 3 + 1] = fg; words[i * 3 + 2] = bg
   }
@@ -235,7 +247,8 @@ const SPR_C: Record<string, number> = { '#': OUTLINE, h: ORANGE_HI, o: ORANGE, s
 
 const drawProps = (b: Buf, s: CS, x: number, y: number, col: number) => {
   if (s === 'reading' || s === 'editing') {
-    rect(b, x, y, 6, 7, 0xcfd8e3)
+    rect(b, x, y, 6, 7, 0x8f9bb0) // muted paper with a folded corner
+    px(b, x + 5, y, 0x0a0d14); px(b, x + 4, y, 0x5b6678); px(b, x + 4, y + 1, 0x5b6678); px(b, x + 5, y + 1, 0x5b6678)
     const lc = s === 'editing' ? C.editing : 0x6b7a8f
     const grow = s === 'editing' ? 1 + ((frame >> 2) % 4) : 4
     for (let l = 0; l < 3; l++) rect(b, x + 1, y + 1 + l * 2, Math.min(4, l === 2 ? grow - 1 : grow), 1, lc)
@@ -489,28 +502,139 @@ const flatten = (n: Node, prefix = '', out: Row[] = []) => {
   return out
 }
 
-const resetIn = (iso: string | undefined, now: number) => {
-  if (!iso) return ''
-  const ms = Date.parse(iso) - now
-  if (!(ms > 0)) return ''
+// ---------- drawing: bottom block (recent / agents / limits / status) ----------
+const fmtMs = (ms: number) => {
+  if (!(ms > 0)) return '0m'
   const h = Math.floor(ms / 3.6e6), m = Math.floor((ms % 3.6e6) / 6e4)
   if (h >= 24) return `${Math.floor(h / 24)}d${h % 24}h`
-  return h ? `${h}h${String(m).padStart(2, '0')}m` : `${m}m`
+  if (h) return `${h}h${String(m).padStart(2, '0')}m`
+  return m ? `${m}m` : `${Math.max(1, Math.floor(ms / 1000))}s`
 }
-const drawLimit = (b: Buf, y: number, label: string, rl: Limit | undefined, now: number) => {
+const RULE = dark(DIM, 0.3)
+// a labelled section header: dim label, optional info, then a thin pixel rule
+const section = (b: Buf, y: number, label: string, info = '', infoColor = DIM) => {
+  text(b, 2, y, label, DIM)
+  let x = 3 + label.length
+  if (info) {
+    text(b, x + 1, y, info, infoColor)
+    x += info.length + 2
+  }
+  if (x < b.w - 3) text(b, x + 1, y, '─'.repeat(b.w - 3 - x - 1), RULE)
+}
+
+const WIN = { five: 5 * 3600e3, week: 7 * 86400e3 }
+const BAR_X = 8 // the column every bottom bar starts in
+const CTX_W = 8
+// usage left -> color, a continuous red - yellow - green ramp
+const leftColor = (left: number) => (left > 50 ? mix(C.editing, C.edited, (left - 50) / 50) : mix(C.error, C.editing, left / 50))
+
+const drawLimit = (b: Buf, y: number, label: string, rl: Limit | undefined, now: number, winMs: number, note?: string) => {
   const W = b.w
   text(b, 2, y, label, DIM)
-  const left = rl ? Math.max(0, Math.min(100, 100 - rl.used)) : -1
-  const info = rl ? `${Math.round(left)}% ${resetIn(rl.resetsAt, now)}`.trimEnd() : '--'
-  const barX = 8
-  const barW = Math.max(6, W - barX - 3 - 12)
-  rect(b, barX, y * 2, barW, 2, dark(DIM, 0.35))
-  if (rl) {
-    let col = left > 50 ? C.edited : left > 20 ? C.editing : C.error
-    if (left <= 10 && (frame >> 3) % 2) col = mix(col, 0xffffff, 0.35)
-    rect(b, barX, y * 2, Math.round((barW * left) / 100), 2, col)
-    text(b, W - 2 - info.length, y, info, col)
-  } else text(b, W - 2 - info.length, y, info, DIM)
+  const barX = BAR_X
+  const barW = Math.max(6, W - barX - 3 - 15)
+  // slim bar: one pixel row in the lower half of the cell, the fill only (no track)
+  if (!rl) {
+    text(b, barX + 1, y, note ?? '--', DIM)
+    return
+  }
+  const left = Math.max(0, Math.min(100, 100 - rl.used))
+  const toReset = rl.resetsAt ? Date.parse(rl.resetsAt) - now : NaN
+  let col = leftColor(left)
+  if (left <= 10 && (frame >> 3) % 2) col = dark(col, 0.45)
+  rect(b, barX, y * 2 + 1, Math.round((barW * left) / 100), 1, col)
+
+  let info = `${Math.round(left)}%`
+  let infoCol = col
+  if (toReset > 0 && toReset <= winMs) {
+    // projected empty: used so far / time elapsed gives the average pace
+    const elapsed = winMs - toReset
+    if (rl.used >= 3 && elapsed > winMs * 0.03) {
+      const eta = (left / rl.used) * elapsed
+      if (eta < toReset * 0.95) {
+        info += ` ~${fmtMs(eta)}`
+        infoCol = C.error
+      } else info += ` ${fmtMs(toReset)}`
+    } else info += ` ${fmtMs(toReset)}`
+  }
+  text(b, W - 2 - info.length, y, info, infoCol)
+}
+
+// one slim row of segments split by thin vertical bars; the ctx bar starts in
+// the same column as the 5H / WEEK bars above it
+const SEP = dark(DIM, 0.6)
+const drawStatus = (b: Buf, y: number, now: number) => {
+  let x = 2
+  const seg = (s: string, c: number) => { text(b, x, y, s, c); x += s.length }
+  const bar = () => { text(b, x + 1, y, '│', SEP); x += 3 }
+  if (ctxPct !== undefined) {
+    const pct = Math.min(100, Math.max(0, ctxPct))
+    const cc = pct > 85 ? C.error : pct > 65 ? C.editing : C.read
+    text(b, 2, y, 'ctx', DIM)
+    const bx = BAR_X
+    rect(b, bx, y * 2 + 1, Math.max(1, Math.round((CTX_W * pct) / 100)), 1, cc)
+    x = bx + CTX_W + 1
+    seg(`${Math.round(pct)}%`, cc)
+    bar()
+  }
+  seg(fmtMs(now - sessionStart), DIM)
+  bar()
+  seg(`${stats.calls} calls`, DIM)
+  if (stats.fail) {
+    bar()
+    seg(`${stats.fail} fail`, C.error)
+  }
+}
+
+const drawAgents = (b: Buf, top: number, k: number, now: number) => {
+  const W = b.w
+  const live = agents.filter(a => !a.done && now - a.last < 8000).length
+  if (!agents.length) {
+    section(b, top, 'AGENTS', 'none')
+    return
+  }
+  section(b, top, 'AGENTS', `${live} active / ${agents.length} total`, live ? C.agent : DIM)
+  // most active first, then newest
+  const order = [...agents].sort((a, c) => {
+    const la = !a.done && now - a.last < 8000 ? 1 : 0
+    const lc = !c.done && now - c.last < 8000 ? 1 : 0
+    return lc - la || c.born - a.born
+  })
+  order.slice(0, k).forEach((a, i) => {
+    const y = top + 1 + i
+    const alive = !a.done && now - a.last < 8000
+    const dot = a.done ? C.edited : alive ? (frame % 8 < 4 ? C.agent : mix(C.agent, BG, 0.5)) : DIM
+    rect(b, 2, y * 2, 2, 1, dot)
+    const ty = a.type.replace('general-purpose', 'general').slice(0, 10)
+    text(b, 5, y, ty, alive ? C.agent : DIM)
+    const right = `${a.tools} calls ${fmtMs(now - a.born)}`
+    text(b, 6 + ty.length, y, a.desc.slice(0, Math.max(1, W - 8 - ty.length - right.length)), alive ? TEXT : DIM)
+    text(b, W - 2 - right.length, y, right, DIM)
+  })
+}
+
+const drawRecent = (b: Buf, top: number, n: number) => {
+  const W = b.w
+  section(b, top, 'RECENT')
+  const recent = acts.slice(-n)
+  if (!recent.length) text(b, 5, top + 1, 'no activity yet', DIM)
+  recent.forEach((a, i) => {
+    const y = top + 1 + i
+    const v = verbOf(a.tool)
+    const running = a.end === undefined
+    const failed = a.ok === false
+    const dot = running ? (frame % 8 < 4 ? C.editing : dark(C.editing, 0.45)) : failed ? C.error : C.edited
+    rect(b, 2, y * 2, 2, 1, dot)
+    text(b, 5, y, v.t.padEnd(6), running ? v.c : mix(DIM, v.c, 0.7))
+    const diff = a.add || a.del ? `+${a.add} -${a.del}` : ''
+    const dur = running ? '' : `${(((a.end ?? 0) - a.start) / 1000).toFixed(1)}s`
+    const right = [diff, dur].filter(Boolean).join(' ')
+    const room = Math.max(1, W - 14 - right.length - 1)
+    const nm = a.name.slice(0, room)
+    text(b, 12, y, nm, running ? TEXT : failed ? mix(DIM, C.error, 0.5) : DIM)
+    if (failed && a.err && nm.length < room - 3) text(b, 12 + nm.length + 1, y, a.err.slice(0, room - nm.length - 1), C.error)
+    if (right) text(b, W - 2 - right.length, y, right, DIM)
+  })
 }
 
 const draw = (b: Buf) => {
@@ -522,10 +646,26 @@ const draw = (b: Buf) => {
   const S = 7
   const cardY = S
   const treeLabel = S + 5
-  const compact = H < 30 // short pane: drop RECENT so the limit bars always fit
-  const treeBottom = compact ? H - 5 : H - 8
-  const recentLabel = H - 7
-  const agentRow = H - 3
+  // the bottom block is sized first; the tree gets whatever is left. When the
+  // pane is short it gives up RECENT lines first, then agent rows, then RECENT.
+  let nRecent = Math.max(1, Math.min(4, acts.length)) // only as many rows as there are entries
+  let nAgents = Math.min(3, agents.length)
+  let showRecent = true
+  const bottomRows = () => 5 + (nAgents > 0 ? 1 + nAgents : 1) + (showRecent ? 1 + nRecent : 0)
+  while (H - bottomRows() < treeLabel + 6) {
+    if (nRecent > 1) nRecent--
+    else if (nAgents > 0) nAgents--
+    else if (showRecent) showRecent = false
+    else break
+  }
+  const statusY = H - 1
+  const statusRule = H - 2
+  const weekY = H - 3
+  const fiveY = H - 4
+  const sepY = H - 5
+  const agentsTop = sepY - (nAgents > 0 ? 1 + nAgents : 1)
+  const recentTop = agentsTop - (showRecent ? 1 + nRecent : 0)
+  const treeBottom = recentTop - 1
 
   // stage
   const cs = charState(now)
@@ -539,7 +679,7 @@ const draw = (b: Buf) => {
 
   // FILE MAP
   const treeRows = Math.max(1, treeBottom - treeLabel - 1)
-  text(b, 2, treeLabel, 'FILES', DIM)
+  section(b, treeLabel, 'FILES')
   const all = [...files.entries()].sort((a, c) => c[1].touched - a[1].touched)
   let rows: Row[] = [], label = ''
   for (let k = Math.min(all.length, treeRows); k >= 1; k--) {
@@ -571,7 +711,7 @@ const draw = (b: Buf) => {
     const nx = 3 + [...r.prefix].length
     const maxName = W - nx - 13
     const nm = r.node.name + (r.node.file ? '' : '/')
-    if (rec) rect(b, nx, y * 2, 2, 2, col)
+    if (rec) rect(b, nx, y * 2, 2, 1, col)
     const diff = rec && (rec.add || rec.del) ? ` +${rec.add} -${rec.del}` : ''
     const shown = (nm + diff).slice(0, Math.max(1, maxName - (rec ? 3 : 0)))
     text(b, nx + (rec ? 3 : 0), y, shown, active ? TEXT : rec ? mix(DIM, TEXT, 0.3 + 0.7 * heat) : DIM)
@@ -579,37 +719,20 @@ const draw = (b: Buf) => {
       text(b, W - 2 - activeVerb.t.length, y, activeVerb.t, activeVerb.c)
     } else if (rec) {
       const n = Math.ceil(8 * (rec.state === 'editing' ? 1 : heat))
-      for (let k = 0; k < 8; k++) {
-        const on = k < n
-        const c = on ? col : dark(DIM, 0.3)
-        px(b, W - 10 + k, y * 2 + 1, c); px(b, W - 10 + k, y * 2, on ? c : BG)
-      }
+      // the heat fill only; no gray track behind it
+      for (let k = 0; k < n; k++) rect(b, W - 10 + k, y * 2, 1, 2, col)
     }
   })
 
-  // RECENT (newest at the bottom)
-  if (!compact) text(b, 2, recentLabel, 'RECENT', DIM)
-  const recent = compact ? [] : acts.slice(-3)
-  recent.forEach((a, i) => {
-    const y = recentLabel + 1 + (3 - recent.length) + i
-    const v = verbOf(a.tool)
-    const running = a.end === undefined
-    const dot = running ? (frame % 6 < 3 ? 0xffffff : C.editing) : a.ok === false ? C.error : C.edited
-    rect(b, 2, y * 2, 2, 2, dot)
-    text(b, 5, y, v.t.padEnd(6), running ? v.c : mix(DIM, v.c, 0.7))
-    const diff = a.add || a.del ? `+${a.add} -${a.del}` : ''
-    text(b, 12, y, a.name.slice(0, Math.max(1, W - 14 - diff.length - 1)), running ? TEXT : DIM)
-    if (diff) text(b, W - 2 - diff.length, y, diff, DIM)
-  })
-
-  // AGENTS summary
-  const live = agents.filter(a => !a.done && now - a.last < 8000).length
-  text(b, 2, agentRow, 'AGENTS', DIM)
-  text(b, 9, agentRow, agents.length ? `${live} active / ${agents.length} total  ${agents[agents.length - 1].type}`.slice(0, W - 12) : 'none', live ? C.agent : DIM)
-
-  // usage limits (remaining %)
-  drawLimit(b, H - 2, '5H', limits.five, now)
-  drawLimit(b, H - 1, 'WEEK', limits.week, now)
+  // bottom block: RECENT | AGENTS | rule | 5H | WEEK | status
+  if (showRecent) drawRecent(b, recentTop, nRecent)
+  drawAgents(b, agentsTop, nAgents, now)
+  text(b, 2, sepY, '─'.repeat(W - 4), RULE)
+  const noLimits = !limits.five && !limits.week
+  drawLimit(b, fiveY, '5H', limits.five, now, WIN.five, noLimits ? 'usage shown for subscription accounts' : undefined)
+  drawLimit(b, weekY, 'WEEK', limits.week, now, WIN.week)
+  text(b, 2, statusRule, '─'.repeat(W - 4), RULE)
+  drawStatus(b, statusY, now)
 }
 
 const frameCells = () => {
@@ -623,9 +746,13 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'pixel', description: 'Open the Pixel pane' })
-    void $.ui.open({ id: PANE, title: 'Pixel' })
+    void $.ui.open({ id: PANE, title: 'Pixel', backgroundColor: 'transparent' })
     try {
-      setLimits((await $.session.usage()).rateLimits)
+      const u: any = await $.session.usage()
+      setLimits(u.rateLimits)
+      if (typeof u.context?.percent === 'number') ctxPct = u.context.percent
+      const started = typeof u.startedAt === 'number' ? u.startedAt : Date.parse(u.startedAt)
+      if (started > 0) sessionStart = started
     } catch {
       // no reading yet; session.measure fills it in
     }
@@ -640,11 +767,12 @@ export const register: Register = on => {
 
   on('session.measure', async ($, e, next) => {
     setLimits(e.rateLimits)
+    if (typeof e.context?.percent === 'number') ctxPct = e.context.percent
     return next(e)
   })
 
   on('command.run', { command: 'pixel' }, async $ => {
-    await $.ui.open({ id: PANE, title: 'Pixel' })
+    await $.ui.open({ id: PANE, title: 'Pixel', backgroundColor: 'transparent' })
     return { text: 'Pixel opened.' }
   })
 
@@ -675,6 +803,7 @@ export const register: Register = on => {
       file: d.file, start: now, agent: ev.agentId, add: df.add, del: df.del,
     }
     acts.push(act)
+    stats.calls++
     if (acts.length > 400) acts.splice(0, acts.length - 400)
     holdAct = act
     holdUntil = now + 900
@@ -691,11 +820,13 @@ export const register: Register = on => {
       files.set(file, rec)
     }
 
-    const finish = (ok: boolean) => {
+    const finish = (ok: boolean, why?: unknown) => {
       const t = Date.now()
       act.end = t; act.ok = ok
       lastActivity = t
       if (!ok) {
+        stats.fail++
+        if (typeof why === 'string' && why) act.err = why.replace(/\s+/g, ' ').slice(0, 60)
         errUntil = t + 1100
         burst(stage.cx, stage.headY, C.error, 10, 1)
       } else if (EDIT.has(ev.tool)) {
@@ -709,10 +840,11 @@ export const register: Register = on => {
     }
     try {
       const r: any = await next(e)
-      finish(!(r && (r.deny || r.isError || r.is_error || r.result?.is_error)))
+      const bad = !!(r && (r.deny || r.isError || r.is_error || r.result?.is_error))
+      finish(!bad, r?.deny)
       return r
     } catch (err) {
-      finish(false)
+      finish(false, err instanceof Error ? err.message : undefined)
       throw err
     }
   }).catch(($, e, next) => (next.called ? next(e) : next(e))) // an observer must never block the tool
