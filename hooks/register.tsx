@@ -1,24 +1,29 @@
 import type { Register } from 'claude-code'
 
-import { resolveLang, WORDS, type Lang } from './i18n'
-import { createModel, isEnded, MAIN, type Act } from './model'
+import { createModel, isEnded, MAIN, nameOf, type Act } from './model'
 import { panel, type Limit } from './panel'
-import { C, createStage, STAGE_ROWS, type Mood, type Scene } from './stage'
+import { createStage, GONE_AFTER, type Activity, type Mood, type Scene } from './stage'
+import { agentColor, C } from './theme'
+import type { Verb } from './words'
 
 const PANE = 'pixel'
 const KEY = 'mc'
 const FRAME_MS = 66
 const TICK_MS = 1000
 
-export const register: Register = (on, options) => {
+const ACTIVITY: Record<Verb, Activity> = {
+  read: 'read', list: 'read', edit: 'edit', write: 'edit', run: 'run', search: 'search', fetch: 'web',
+  websearch: 'web', delegate: 'other', todo: 'other', skill: 'other', message: 'other', ask: 'other', mcp: 'other', tool: 'other',
+}
+
+export const register: Register = on => {
   // session-lifetime state; a reload starts over
   const model = createModel()
   const stage = createStage()
   const limits: { five?: Limit; week?: Limit } = {}
-  let lang: Lang = 'en'
   let ctxPct: number | undefined
   let sessionStart = Date.now()
-  let geom = { cols: 48, rows: 30 }
+  let geom = { cols: 48, rows: 30, stage: 9 }
   let turnActive = false
   let holdAct: Act | undefined
   let holdUntil = 0
@@ -28,11 +33,12 @@ export const register: Register = (on, options) => {
   let lastActivity = Date.now()
   let timers: { cancel: () => void }[] = []
 
-  const moodOf = (act: Act): Mood =>
-    act.verb === 'edit' || act.verb === 'write' ? 'editing'
-      : act.verb === 'run' ? 'running'
-      : act.verb === 'delegate' ? 'spawn'
-      : 'reading'
+  const moodOf = (act: Act): Mood => {
+    if (act.verb === 'delegate') return 'spawn'
+    if (act.verb === 'ask') return 'asking'
+    const activity = ACTIVITY[act.verb]
+    return activity === 'other' ? 'thinking' : activity
+  }
 
   /** The big character is the main loop alone; subagents are the small ones. */
   const scene = (now: number): Scene => {
@@ -47,25 +53,29 @@ export const register: Register = (on, options) => {
       : now - lastActivity > 25000 ? 'sleep'
       : 'idle'
     const minions = [...model.agents.values()]
-      // a finished one stays long enough to be seen ticking off
-      .filter(a => a.id !== MAIN && (!isEnded(a.status) || now - (a.ended ?? 0) < 6000))
-      // working ones first: the stage has few places
-      .sort((a, b) => Number(isEnded(a.status)) - Number(isEnded(b.status)) || a.num - b.num)
-      .map(a => ({
-        num: a.num,
-        born: a.born,
-        error: a.errorUntil > now,
-        state: a.status === 'completed' ? ('done' as const)
-          : a.status === 'failed' || a.status === 'killed' ? ('failed' as const)
-          : a.status === 'running' ? ('running' as const)
-          : ('waiting' as const),
-      }))
+      // a finished one stays long enough to cheer and walk off
+      .filter(a => a.id !== MAIN && (!isEnded(a.status) || now - (a.ended ?? 0) < GONE_AFTER))
+      .map(a => {
+        const act = a.open[a.open.length - 1]
+        return {
+          num: a.num,
+          label: nameOf(a, model.agents, 7),
+          born: a.born,
+          ended: a.ended,
+          error: a.errorUntil > now,
+          doing: act ? ACTIVITY[act.verb] : undefined,
+          state: a.status === 'completed' ? ('done' as const)
+            : a.status === 'failed' || a.status === 'killed' ? ('failed' as const)
+            : a.status === 'running' ? ('working' as const)
+            : ('waiting' as const),
+        }
+      })
     return { mood, minions }
   }
 
   const frameCells = () => {
     const now = Date.now()
-    return stage.cells(geom.cols, scene(now), now)
+    return stage.cells(geom.cols, geom.stage, scene(now), now)
   }
 
   const setLimits = (rls: readonly { kind: string; percentUsed: number; resetsAt?: string }[]) => {
@@ -78,19 +88,7 @@ export const register: Register = (on, options) => {
   }
 
   on('session.start', async ($, e, next) => {
-    let preferred: unknown
-    try {
-      preferred = await $.settings.read({ key: 'language' })
-    } catch {
-      preferred = undefined
-    }
-    lang = resolveLang(options.language, [
-      preferred,
-      await $.env.get('LC_ALL'),
-      await $.env.get('LANG'),
-      Intl.DateTimeFormat().resolvedOptions().locale,
-    ])
-    await $.command.register({ name: 'pixel', description: WORDS[lang].command })
+    await $.command.register({ name: 'pixel', description: 'Open the Pixel pane' })
     void $.ui.open({ id: PANE, title: 'Pixel', backgroundColor: 'transparent' })
     try {
       const u: any = await $.session.usage()
@@ -139,7 +137,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'pixel' }, async $ => {
     await $.ui.open({ id: PANE, title: 'Pixel', backgroundColor: 'transparent' })
-    return { text: WORDS[lang].opened }
+    return { text: 'Pixel opened.' }
   })
 
   // turns of the main loop and of each subagent raise the same events: tell them apart
@@ -162,7 +160,7 @@ export const register: Register = (on, options) => {
       stage.jump()
       stage.burst(0xffe27a, 12, 1.1)
       stage.burst(0xffffff, 6, 0.7)
-    } else stage.burst(C.edited, 6, 0.7)
+    } else stage.burst(agentColor(model.agents.get(e.agentId)?.num ?? 1), 6, 0.7)
     $.ui.invalidate('ui.render')
     return next(e)
   })
@@ -190,7 +188,7 @@ export const register: Register = (on, options) => {
           succUntil = t + 600
           stage.jump()
         }
-        stage.burst(C.edited, 8, 0.9)
+        stage.burst(C.done, 8, 0.9)
       }
       $.ui.invalidate('ui.render')
     }
@@ -209,7 +207,7 @@ export const register: Register = (on, options) => {
     if (!r.deny && r.agentId) {
       model.spawn({ id: r.agentId, type: e.subagentType, desc: e.description ?? '', parentId: e.parentAgentId }, Date.now())
       stage.jump()
-      stage.burst(C.agent, 8, 0.9, 4)
+      stage.burst(agentColor(model.agents.get(r.agentId)?.num ?? 1), 8, 0.9)
       $.ui.invalidate('ui.render')
     }
     return r
@@ -223,21 +221,19 @@ export const register: Register = (on, options) => {
     const total = e.viewport?.columns ?? 160
     const bodyCols = Number(props?.bodyColumns) || Math.floor(total * 0.38)
     const bodyRows = Number(props?.scroll?.bodyRows) || (e.viewport?.rows ?? 40) - 6
-    geom = {
-      cols: Math.max(30, Math.min(120, bodyCols)),
-      rows: Math.max(18, Math.min(60, bodyRows)),
-    }
+    const rows = Math.max(18, Math.min(60, bodyRows))
+    // a tall pane gets a taller sky; the last stage row holds the names
+    geom = { cols: Math.max(30, Math.min(120, bodyCols)), rows, stage: rows >= 34 ? 12 : 9 }
     const now = Date.now()
     // only the terminal has Raster; elsewhere the words alone say everything
     const picture = e.surface === 'terminal'
     return (
       <Box flexDirection="column">
-        {picture ? <Raster key={KEY} columns={geom.cols} rows={STAGE_ROWS} cells={frameCells()} /> : null}
+        {picture ? <Raster key={KEY} columns={geom.cols} rows={geom.stage} cells={frameCells()} /> : null}
         {panel(ui, {
           model,
-          lang,
           cols: geom.cols,
-          rows: geom.rows - (picture ? STAGE_ROWS : 0),
+          rows: geom.rows - (picture ? geom.stage : 0),
           now,
           sessionStart,
           ctxPct,

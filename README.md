@@ -4,9 +4,11 @@
 
 Animated pixel mission-control pane for Claude Code. It sits beside the chat and shows, at a glance, **what every agent is doing**, which files are being touched, and how much of your usage limits is left.
 
-<img src="docs/images/pane-en.png" alt="pixel pane with the main loop and four subagents at work" width="400">
+<img src="docs/images/pane.png" alt="pixel pane with the main loop and four subagents at work" width="400">
 
-<sub>The images in this README are rendered from the mod's own layout with made-up sample data, not captured from a real session.</sub>
+<img src="docs/images/stage.gif" alt="helpers walking onto the stage, working and finishing" width="520">
+
+<sub>Both images are drawn from the mod's own layout and pixel code with made-up sample data, not captured from a real session.</sub>
 
 ## Install
 
@@ -40,31 +42,27 @@ then run `/reload-plugins` in the session.
 - `/pixel` opens the pane. It also tries to open on session start; a pane opened unasked needs a terminal of about 144 columns or more, so on a narrower terminal just run `/pixel`.
 - Close it with the close mark on the pane's frame.
 
-## Language
-
-The `language` option takes `auto` (default), `ko` or `en`. `auto` looks at Claude Code's `language` setting, then `LC_ALL`, `LANG` and the system locale, and shows Korean for a Korean one, English otherwise.
-
 ## What you see
 
 | Area | Shows |
 |---|---|
-| Stage | The big pixel character is the main conversation. Subagents are the small ones beside it, numbered like the list: purple working, yellow waiting, green done, red failed. |
-| Agents | The main loop and each subagent: status, type, **what it is doing now** (such as `Reading · token.ts`), elapsed time, and its task and call count when there is room. Agents spawned by agents are indented. |
-| Files | A tree of the files touched. A file being worked on gets `▶` and the number of the agent on it (`M` for main). |
-| Recent | Who did what, with result, `+N -M` and duration. |
-| Limits | Remaining % of the `5H` and `WEEK` usage windows. If the average pace so far would empty a window before it resets, a red `~` estimates when it runs out. |
+| Stage | The big pixel character is the main conversation. It gets a monitor when editing, a book when reading, a terminal when running, a magnifier when searching, a globe on the web. Subagents walk in beside it, each with its own color, name and a small tool over its head; they cheer and walk off when done. |
+| Agents | The main loop and each subagent: status, name, **what it is doing now** (verb and target), time, and its task when there is room. Agents spawned by agents are marked with an arrow. |
+| Files | Files touched, grouped by folder. A file being worked on gets a marker, with the agent on it at the right. |
+| Recent | Finished actions: who, what, how long. |
+| Limits | Remaining % of the 5h and weekly usage windows. If the average pace so far would empty a window before it resets, a red time marked with ~ estimates when it runs out. |
 | Status | Context window fill, session time, tool calls and failures. |
 
 ## Notes and limitations
 
 - Only the agents of **this conversation** are shown, not sessions open in other terminals.
 - The three most recently finished agents keep their own row; older ones are counted on one line. In a short pane finished agents fold first, then the rest become `+N more`.
-- The pixel picture is drawn in the terminal only; other surfaces show the words.
+- The pixel picture is drawn in the terminal only; other surfaces show the words. A narrow pane hides the desk and tools of the main character to make room for subagents.
 - The limit bars need a subscription account that reports usage windows; otherwise they show `--`.
 - The `~` run-out estimate extrapolates the average pace since the window started, so it is rough early in a window.
 - `+N -M` is counted from the tool input (lines in the old and new text), so it is an approximation, not a git diff.
 - Files touched through `Bash` or `PowerShell` are not tracked; they appear on the agent's activity line only.
-- 0.3.0 was checked with `claude plugin test` and a headless session on Windows 11. How the pane looks on a real terminal screen has not been checked yet.
+- 0.4.0 was checked with `claude plugin test` on Windows 11. How the pane looks on a real terminal screen has not been checked.
 
 ## Development
 

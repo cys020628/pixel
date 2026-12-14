@@ -1,4 +1,4 @@
-import type { Status, Verb } from './i18n'
+import type { Status, Verb } from './words'
 
 export const MAIN = ''
 
@@ -219,3 +219,18 @@ export const createModel = () => {
 }
 
 export type Model = ReturnType<typeof createModel>
+
+const shortType = (type: string) => {
+  const last = type.split(':').pop() || 'agent'
+  return last === 'general-purpose' ? 'general' : last
+}
+
+/** How an agent is called; two of one type are told apart by number. `max` cuts it to fit. */
+export const nameOf = (a: Agent, agents: ReadonlyMap<string, Agent>, max = 14): string => {
+  if (a.id === MAIN) return 'main'
+  const type = shortType(a.type)
+  const twin = [...agents.values()].some(x => x.id !== a.id && x.id !== MAIN && shortType(x.type) === type)
+  if (!twin) return type.slice(0, max)
+  const n = String(a.num)
+  return `${type.slice(0, max - n.length - 1)} ${n}`
+}

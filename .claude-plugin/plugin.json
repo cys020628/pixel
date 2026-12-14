@@ -1,18 +1,5 @@
 {
   "name": "pixel",
-  "version": "0.3.0",
-  "description": "Pixel-style animated pane (/pixel): every agent and what it is doing, live file tree and tool activity, in Korean or English.",
-  "userConfig": {
-    "language": {
-      "type": "string",
-      "title": "Language / 언어",
-      "description": "auto follows Claude Code language setting and the system locale",
-      "default": "auto",
-      "options": [
-        "auto",
-        "ko",
-        "en"
-      ]
-    }
-  }
+  "version": "0.4.0",
+  "description": "Pixel-style animated pane (/pixel): every agent and what it is doing, live files and tool activity."
 }
